@@ -20,6 +20,20 @@ export function normalizeDependabotTitle(title) {
 }
 
 /**
+ * Returns true when a Dependabot title identifies a single package/version bump
+ * (`from <old> to <new>`) rather than a generic grouped or versionless title
+ * (e.g. `Bump the npm_and_yarn group with 2 updates` or `Bump foo and bar`).
+ * Grouped/versionless PRs must match by branch ref rather than title + scope so
+ * distinct updates sharing a generic title are never silently closed.
+ */
+export function isVersionSpecificDependabotTitle(title) {
+  const norm = normalizeDependabotTitle(title);
+  if (!norm) return false;
+  if (/\bthe\s+.+\s+group\b/.test(norm)) return false;
+  return /\bfrom\s+\S+\s+to\s+\S+/.test(norm);
+}
+
+/**
  * Extracts `<ecosystem>` plus any non-branch directory segments from a
  * Dependabot head ref (`dependabot/<ecosystem>/[dir...]/[branch?]/<pkg-ver>`).
  * Returns `null` for non-Dependabot or unrecognized branch formats.
@@ -35,6 +49,34 @@ export function extractDependabotScope(headRef, ignoredSegments = []) {
   );
   const middle = parts.slice(2, -1).filter((seg) => !ignored.has(seg));
   return [ecosystem, ...middle].join("/").toLowerCase();
+}
+
+/**
+ * Normalizes a Dependabot head ref by removing only target/base branch segments
+ * while keeping the leaf (`<pkg-ver>` or `<group>-<hash>`).
+ */
+export function normalizeDependabotHeadRef(headRef, ignoredSegments = []) {
+  if (!headRef) return null;
+  if (!headRef.startsWith("dependabot/")) return headRef;
+  const parts = headRef.split("/").filter(Boolean);
+  if (parts.length < 3) return headRef;
+
+  const ecosystem = parts[1];
+  const leaf = parts[parts.length - 1];
+  const ignored = new Set(
+    ignoredSegments.filter(Boolean).flatMap((seg) => seg.split("/").filter(Boolean))
+  );
+  const middle = parts.slice(2, -1).filter((seg) => !ignored.has(seg));
+  return ["dependabot", ecosystem, ...middle, leaf].join("/");
+}
+
+function dependabotHeadRefsMatch(headRefA, headRefB, ignoredSegments = []) {
+  if (!headRefA || !headRefB) return false;
+  if (headRefA === headRefB) return true;
+  return (
+    normalizeDependabotHeadRef(headRefA, ignoredSegments) ===
+    normalizeDependabotHeadRef(headRefB, ignoredSegments)
+  );
 }
 
 function dependabotScopesMatch(headRefA, headRefB, ignoredSegments = []) {
@@ -102,7 +144,12 @@ export async function decideAction({
     return { action: "noop", reason: `already targets ${targetBranch}` };
   }
 
+  if (pr.eventAction === "reopened" && pr.eventSender && pr.eventSender !== DEPENDABOT_LOGIN) {
+    return { action: "noop", reason: `reopened manually by ${pr.eventSender}` };
+  }
+
   const normTitle = normalizeDependabotTitle(pr.title);
+  const canMatchByTitle = isVersionSpecificDependabotTitle(pr.title);
   const scopeIgnoredSegments = [targetBranch, pr.baseRef];
 
   // 1. Check for an already-open Dependabot PR on the target branch.
@@ -113,9 +160,13 @@ export async function decideAction({
     const titleMatches =
       normTitle !== "" && normalizeDependabotTitle(candidate.title) === normTitle;
     const initialHeadRef = candidate.head?.ref || "";
-    const exactHeadMatch = Boolean(pr.headRef && initialHeadRef && initialHeadRef === pr.headRef);
+    const initialHeadMatch = dependabotHeadRefsMatch(
+      pr.headRef,
+      initialHeadRef,
+      scopeIgnoredSegments
+    );
 
-    if (!exactHeadMatch && !titleMatches) continue;
+    if (!initialHeadMatch && !titleMatches) continue;
 
     let candidateHeadRef = initialHeadRef;
     if (!candidateHeadRef && typeof getPullDetails === "function") {
@@ -124,8 +175,10 @@ export async function decideAction({
     }
 
     if (
-      (pr.headRef && candidateHeadRef && candidateHeadRef === pr.headRef) ||
-      (titleMatches && dependabotScopesMatch(pr.headRef, candidateHeadRef, scopeIgnoredSegments))
+      dependabotHeadRefsMatch(pr.headRef, candidateHeadRef, scopeIgnoredSegments) ||
+      (canMatchByTitle &&
+        titleMatches &&
+        dependabotScopesMatch(pr.headRef, candidateHeadRef, scopeIgnoredSegments))
     ) {
       return {
         action: "close_duplicate_open",
@@ -147,14 +200,17 @@ export async function decideAction({
 
   for (const candidate of mergedCandidates) {
     const details =
-      candidate.merged_at && candidate.merge_commit_sha
+      candidate.merged_at && candidate.merge_commit_sha && (candidate.head?.ref || !pr.headRef)
         ? candidate
         : typeof getPullDetails === "function"
           ? await getPullDetails(candidate.number)
           : candidate;
 
     const candidateHeadRef = details?.head?.ref || candidate.head?.ref || "";
-    if (!dependabotScopesMatch(pr.headRef, candidateHeadRef, scopeIgnoredSegments)) {
+    const matchesCandidate = canMatchByTitle
+      ? dependabotScopesMatch(pr.headRef, candidateHeadRef, scopeIgnoredSegments)
+      : dependabotHeadRefsMatch(pr.headRef, candidateHeadRef, scopeIgnoredSegments);
+    if (!matchesCandidate) {
       continue;
     }
 
@@ -194,9 +250,32 @@ export async function decideAction({
     if (seenNumbers.has(candidate.number)) continue;
     seenNumbers.add(candidate.number);
     if (candidate.user?.login !== DEPENDABOT_LOGIN) continue;
-    if (normTitle === "" || normalizeDependabotTitle(candidate.title) !== normTitle) continue;
+
     const createdMs = Date.parse(candidate.created_at || "");
-    if (Number.isFinite(createdMs) && nowMs - createdMs <= LOOP_WINDOW_MS) {
+    if (!Number.isFinite(createdMs) || nowMs - createdMs > LOOP_WINDOW_MS) continue;
+
+    const titleMatches =
+      normTitle !== "" && normalizeDependabotTitle(candidate.title) === normTitle;
+    const initialHeadRef = candidate.head?.ref || "";
+    const initialHeadMatch = dependabotHeadRefsMatch(
+      pr.headRef,
+      initialHeadRef,
+      scopeIgnoredSegments
+    );
+    if (!initialHeadMatch && !titleMatches) continue;
+
+    let candidateHeadRef = initialHeadRef;
+    if (!candidateHeadRef && typeof getPullDetails === "function") {
+      const details = await getPullDetails(candidate.number);
+      candidateHeadRef = details?.head?.ref || "";
+    }
+
+    const matchesCandidate =
+      dependabotHeadRefsMatch(pr.headRef, candidateHeadRef, scopeIgnoredSegments) ||
+      (canMatchByTitle &&
+        titleMatches &&
+        dependabotScopesMatch(pr.headRef, candidateHeadRef, scopeIgnoredSegments));
+    if (matchesCandidate) {
       recentCount += 1;
     }
   }
@@ -236,6 +315,36 @@ async function githubRequest(token, path, options = {}) {
   }
 
   return res.status === 204 ? null : res.json();
+}
+
+/**
+ * Lists open PRs targeting `base` via the strongly consistent Pulls API,
+ * avoiding Search API indexing lag and returning `head.ref` directly.
+ */
+async function listOpenPulls(
+  token,
+  repo,
+  base,
+  { maxPages = MAX_SEARCH_PAGES, perPage = 100 } = {}
+) {
+  const items = [];
+  for (let page = 1; page <= maxPages; page += 1) {
+    const params = new URLSearchParams({
+      state: "open",
+      base,
+      sort: "updated",
+      direction: "desc",
+      per_page: String(perPage),
+      page: String(page),
+    });
+    const data = await githubRequest(token, `/repos/${repo}/pulls?${params.toString()}`);
+    const batch = Array.isArray(data) ? data : [];
+    items.push(...batch);
+    if (batch.length < perPage) {
+      break;
+    }
+  }
+  return items;
 }
 
 /**
@@ -333,7 +442,7 @@ export async function executeDecision({
   const closeCommentByAction = {
     close_duplicate_open: `Closed duplicate Dependabot PR — an identical PR is already open against \`${targetBranch}\` (#${decision.existingPrNumber}).`,
     close_already_merged: `Closed duplicate Dependabot PR — this update was already merged into \`${targetBranch}\` (#${decision.existingPrNumber}) and is pending release to \`${prBaseRef}\`.`,
-    close_loop_guard: `⚠️ **Dependabot loop guard triggered** — closed this PR because ${decision.recentCount} matching Dependabot PRs were already created in the last 24 hours. If this is a legitimate security update, please review and reopen or retarget it to \`${targetBranch}\` manually.`,
+    close_loop_guard: `⚠️ **Dependabot loop guard triggered** — closed this PR because ${decision.recentCount} matching Dependabot PRs were already created in the last 24 hours. If this is a legitimate security update, please review, reopen, and retarget it to \`${targetBranch}\` manually.`,
   };
 
   // Close the PR first so a failed PATCH never leaves an open PR with a misleading "Closed" comment.
@@ -364,6 +473,8 @@ async function main() {
   const prHeadRef = process.env.PR_HEAD_REF || "";
   const prBaseRef = process.env.PR_BASE_REF || "main";
   const prAuthor = process.env.PR_AUTHOR || "";
+  const prEventAction = process.env.PR_EVENT_ACTION || "";
+  const prEventSender = process.env.PR_EVENT_SENDER || "";
   const targetBranch = process.env.TARGET_BRANCH || "staging";
 
   if (!token || !repo || !Number.isInteger(prNumber) || prNumber <= 0) {
@@ -386,7 +497,7 @@ async function main() {
 
   const [openTargetPrs, mergedTargetPrs, recentDependabotPrs, latestReleasePrs] = await Promise.all(
     [
-      searchPulls(token, `repo:${repo} is:pr author:app/dependabot base:${targetBranch} is:open`),
+      listOpenPulls(token, repo, targetBranch),
       searchPulls(token, `repo:${repo} is:pr author:app/dependabot base:${targetBranch} is:merged`),
       searchPulls(token, `repo:${repo} is:pr author:app/dependabot created:>=${since24hIso}`),
       searchPulls(token, `repo:${repo} is:pr is:merged base:${prBaseRef} head:${targetBranch}`, {
@@ -396,7 +507,13 @@ async function main() {
     ]
   );
 
-  const getPullDetails = async (number) => githubRequest(token, `/repos/${repo}/pulls/${number}`);
+  const pullDetailsCache = new Map();
+  const getPullDetails = async (number) => {
+    if (!pullDetailsCache.has(number)) {
+      pullDetailsCache.set(number, githubRequest(token, `/repos/${repo}/pulls/${number}`));
+    }
+    return pullDetailsCache.get(number);
+  };
 
   const latestReleaseToBaseAt = await findLatestReleaseMergedAt(latestReleasePrs, getPullDetails);
 
@@ -427,6 +544,8 @@ async function main() {
       headRef: prHeadRef,
       baseRef: prBaseRef,
       author: prAuthor,
+      eventAction: prEventAction,
+      eventSender: prEventSender,
     },
     targetBranch,
     openTargetPrs,
