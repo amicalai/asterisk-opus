@@ -32,12 +32,13 @@ concurrency:
 
 jobs:
   retarget:
-    # Skip manual human reopens so a maintainer can override loop-guard or
-    # duplicate closures by reopening and retargeting the PR themselves.
+    # Run on both `opened` and `reopened` (including manual human reopens) so
+    # Dependabot PRs never stay stranded on `main`; `retarget-dependabot.mjs`
+    # bypasses auto-close/loop-guard checks on manual human reopens so
+    # maintainers can override previous closures.
     if: >-
       github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.base.ref == 'main' &&
-      (github.event.action != 'reopened' || github.event.sender.login == 'dependabot[bot]')
+      github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

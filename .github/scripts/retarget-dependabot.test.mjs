@@ -7,6 +7,7 @@ import {
   extractDependabotScope,
   findLatestReleaseMergedAt,
   isVersionSpecificDependabotTitle,
+  listOpenPulls,
   normalizeDependabotHeadRef,
   normalizeDependabotTitle,
 } from "./retarget-dependabot.mjs";
@@ -489,10 +490,7 @@ test("isVersionSpecificDependabotTitle distinguishes single-package bumps from g
     isVersionSpecificDependabotTitle("Update lodash requirement from ^4.17.20 to ^4.17.21 in /web"),
     true
   );
-  assert.equal(
-    isVersionSpecificDependabotTitle("Bump foo-group from 1.0.0 to 1.0.1"),
-    true
-  );
+  assert.equal(isVersionSpecificDependabotTitle("Bump foo-group from 1.0.0 to 1.0.1"), true);
   assert.equal(
     isVersionSpecificDependabotTitle("Bump the npm_and_yarn group with 2 updates"),
     false
@@ -531,7 +529,7 @@ test("normalizeDependabotHeadRef strips target/base branch segments while keepin
   );
 });
 
-test("decideAction skips manual human reopens so maintainers can override closures", async () => {
+test("decideAction skips auto-close checks on manual human reopens while still retargeting to staging", async () => {
   const mkPr = (number, createdAt) => ({
     number,
     title: "chore(deps-dev): bump foo from 1.0.0 to 1.0.1",
@@ -565,7 +563,29 @@ test("decideAction skips manual human reopens so maintainers can override closur
     nowMs: NOW,
   });
 
-  assert.deepEqual(humanReopen, { action: "noop", reason: "reopened manually by francoisxr" });
+  assert.deepEqual(humanReopen, {
+    action: "retarget",
+    targetBranch: "staging",
+    reason: "reopened manually by francoisxr",
+  });
+
+  const humanReopenAlreadyOnStaging = await decideAction({
+    pr: {
+      number: 611,
+      title: "chore(deps-dev): bump foo from 1.0.0 to 1.0.1",
+      headRef: "dependabot/npm_and_yarn/foo-1.0.1",
+      baseRef: "staging",
+      author: "dependabot[bot]",
+      eventAction: "reopened",
+      eventSender: "francoisxr",
+    },
+    nowMs: NOW,
+  });
+
+  assert.deepEqual(humanReopenAlreadyOnStaging, {
+    action: "noop",
+    reason: "already targets staging",
+  });
 
   const botReopen = await decideAction({
     pr: {
@@ -764,4 +784,97 @@ test("decideAction loop guard filters by head-ref scope across directories and e
   });
 
   assert.deepEqual(decisionSameDir, { action: "close_loop_guard", recentCount: 3 });
+});
+
+test("decideAction loop guard catches real grouped PR loops with matching hash and fetches details concurrently", async () => {
+  const detailsByPr = {
+    901: { number: 901, head: { ref: "dependabot/npm_and_yarn/staging/npm_and_yarn-a1b2c3d4e5" } },
+    902: { number: 902, head: { ref: "dependabot/npm_and_yarn/npm_and_yarn-a1b2c3d4e5" } },
+    903: { number: 903, head: { ref: "dependabot/npm_and_yarn/main/npm_and_yarn-a1b2c3d4e5" } },
+  };
+  const mkRecent = (number, createdAt) => ({
+    number,
+    title: "Bump the npm_and_yarn group with 2 updates",
+    created_at: createdAt,
+    user: { login: "dependabot[bot]" },
+  });
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const decision = await decideAction({
+    pr: {
+      number: 904,
+      title: "Bump the npm_and_yarn group with 2 updates",
+      headRef: "dependabot/npm_and_yarn/npm_and_yarn-a1b2c3d4e5",
+      baseRef: "main",
+      author: "dependabot[bot]",
+    },
+    recentDependabotPrs: [
+      mkRecent(901, "2026-12-03T10:00:00Z"),
+      mkRecent(902, "2026-12-03T10:30:00Z"),
+      mkRecent(903, "2026-12-03T11:00:00Z"),
+    ],
+    getPullDetails: async (number) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      inFlight -= 1;
+      return detailsByPr[number];
+    },
+    nowMs: NOW,
+  });
+
+  assert.deepEqual(decision, { action: "close_loop_guard", recentCount: 3 });
+  assert.equal(maxInFlight, 3);
+});
+
+test("listOpenPulls sorts by created desc, paginates past human PRs, and filters to Dependabot", async () => {
+  const seenPaths = [];
+  const pages = {
+    1: [
+      { number: 10, user: { login: "francoisxr" } },
+      { number: 9, user: { login: "other-human" } },
+    ],
+    2: [
+      { number: 8, user: { login: "francoisxr" } },
+      {
+        number: 7,
+        user: { login: "dependabot[bot]" },
+        head: { ref: "dependabot/npm_and_yarn/a-1" },
+      },
+    ],
+    3: [
+      { number: 6, user: { login: "francoisxr" } },
+      { number: 5, user: { login: "other-human" } },
+    ],
+    4: [
+      {
+        number: 4,
+        user: { login: "dependabot[bot]" },
+        head: { ref: "dependabot/npm_and_yarn/b-2" },
+      },
+    ],
+  };
+
+  const result = await listOpenPulls("tok", "amicalai/example", "staging", {
+    perPage: 2,
+    request: async (_token, path) => {
+      seenPaths.push(path);
+      const page = Number(new URL(`https://api.github.com${path}`).searchParams.get("page"));
+      return pages[page] || [];
+    },
+  });
+
+  assert.equal(seenPaths.length, 4);
+  for (const path of seenPaths) {
+    const params = new URL(`https://api.github.com${path}`).searchParams;
+    assert.equal(params.get("state"), "open");
+    assert.equal(params.get("base"), "staging");
+    assert.equal(params.get("sort"), "created");
+    assert.equal(params.get("direction"), "desc");
+  }
+  assert.deepEqual(
+    result.map((pr) => pr.number),
+    [7, 4]
+  );
 });

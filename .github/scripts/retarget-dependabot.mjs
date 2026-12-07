@@ -4,7 +4,12 @@ const DEPENDABOT_LOGIN = "dependabot[bot]";
 const LOOP_WINDOW_MS = 24 * 60 * 60 * 1000;
 const LOOP_THRESHOLD = 3;
 const MAX_SEARCH_PAGES = 3;
+const MAX_OPEN_PULL_PAGES = 20;
 export const LOOP_GUARD_LABEL = "dependabot-loop-guard";
+
+function isManualHumanReopen(eventAction, eventSender) {
+  return Boolean(eventAction === "reopened" && eventSender && eventSender !== DEPENDABOT_LOGIN);
+}
 
 /**
  * Strips conventional-commit prefixes (e.g. `chore(deps-dev): `, `build(deps): `)
@@ -118,6 +123,8 @@ export async function findLatestReleaseMergedAt(releasePrs = [], getPullDetails)
 /**
  * Decides what to do with a Dependabot PR targeting `baseRef` (e.g. `main`):
  * - `noop`: not Dependabot or already targeting `targetBranch`
+ * - `retarget` (early): manually reopened by a human — bypasses duplicate/loop-guard
+ *   auto-close checks so maintainers can override closures without stranding the PR on `baseRef`
  * - `close_duplicate_open`: matching Dependabot PR is already open on `targetBranch`
  * - `close_already_merged`: matching Dependabot PR was merged into `targetBranch`
  *   after the latest `targetBranch -> baseRef` release and is confirmed not yet in `baseRef`
@@ -144,8 +151,12 @@ export async function decideAction({
     return { action: "noop", reason: `already targets ${targetBranch}` };
   }
 
-  if (pr.eventAction === "reopened" && pr.eventSender && pr.eventSender !== DEPENDABOT_LOGIN) {
-    return { action: "noop", reason: `reopened manually by ${pr.eventSender}` };
+  if (isManualHumanReopen(pr.eventAction, pr.eventSender)) {
+    return {
+      action: "retarget",
+      targetBranch,
+      reason: `reopened manually by ${pr.eventSender}`,
+    };
   }
 
   const normTitle = normalizeDependabotTitle(pr.title);
@@ -244,8 +255,12 @@ export async function decideAction({
 
   // 3. Circuit breaker: if >= LOOP_THRESHOLD matching Dependabot PRs were
   //    created in the last 24 hours across any base branch, stop retargeting.
+  //    For grouped/versionless titles (`canMatchByTitle === false`), Dependabot's
+  //    `<group>-<hash>` suffix is deterministic for the same update set, so
+  //    matching by normalized head ref catches real close/recreate loops while
+  //    allowing genuinely distinct group updates (different hashes) through.
   const seenNumbers = new Set([pr.number]);
-  let recentCount = 0;
+  const recentCandidates = [];
   for (const candidate of recentDependabotPrs) {
     if (seenNumbers.has(candidate.number)) continue;
     seenNumbers.add(candidate.number);
@@ -264,12 +279,22 @@ export async function decideAction({
     );
     if (!initialHeadMatch && !titleMatches) continue;
 
-    let candidateHeadRef = initialHeadRef;
-    if (!candidateHeadRef && typeof getPullDetails === "function") {
-      const details = await getPullDetails(candidate.number);
-      candidateHeadRef = details?.head?.ref || "";
-    }
+    recentCandidates.push({ candidate, titleMatches, initialHeadRef });
+  }
 
+  const resolvedRecentCandidates = await Promise.all(
+    recentCandidates.map(async ({ candidate, titleMatches, initialHeadRef }) => {
+      let candidateHeadRef = initialHeadRef;
+      if (!candidateHeadRef && typeof getPullDetails === "function") {
+        const details = await getPullDetails(candidate.number);
+        candidateHeadRef = details?.head?.ref || "";
+      }
+      return { titleMatches, candidateHeadRef };
+    })
+  );
+
+  let recentCount = 0;
+  for (const { titleMatches, candidateHeadRef } of resolvedRecentCandidates) {
     const matchesCandidate =
       dependabotHeadRefsMatch(pr.headRef, candidateHeadRef, scopeIgnoredSegments) ||
       (canMatchByTitle &&
@@ -318,28 +343,35 @@ async function githubRequest(token, path, options = {}) {
 }
 
 /**
- * Lists open PRs targeting `base` via the strongly consistent Pulls API,
- * avoiding Search API indexing lag and returning `head.ref` directly.
+ * Lists open Dependabot PRs targeting `base` via the strongly consistent Pulls
+ * API, avoiding Search API indexing lag and returning `head.ref` directly.
+ * Sorts by `created` descending for stable pagination and filters by
+ * `dependabot[bot]` while paging so human PR volume cannot crowd out
+ * Dependabot PRs.
  */
-async function listOpenPulls(
+export async function listOpenPulls(
   token,
   repo,
   base,
-  { maxPages = MAX_SEARCH_PAGES, perPage = 100 } = {}
+  { maxPages = MAX_OPEN_PULL_PAGES, perPage = 100, request = githubRequest } = {}
 ) {
   const items = [];
   for (let page = 1; page <= maxPages; page += 1) {
     const params = new URLSearchParams({
       state: "open",
       base,
-      sort: "updated",
+      sort: "created",
       direction: "desc",
       per_page: String(perPage),
       page: String(page),
     });
-    const data = await githubRequest(token, `/repos/${repo}/pulls?${params.toString()}`);
+    const data = await request(token, `/repos/${repo}/pulls?${params.toString()}`);
     const batch = Array.isArray(data) ? data : [];
-    items.push(...batch);
+    for (const item of batch) {
+      if (item?.user?.login === DEPENDABOT_LOGIN) {
+        items.push(item);
+      }
+    }
     if (batch.length < perPage) {
       break;
     }
@@ -442,7 +474,7 @@ export async function executeDecision({
   const closeCommentByAction = {
     close_duplicate_open: `Closed duplicate Dependabot PR — an identical PR is already open against \`${targetBranch}\` (#${decision.existingPrNumber}).`,
     close_already_merged: `Closed duplicate Dependabot PR — this update was already merged into \`${targetBranch}\` (#${decision.existingPrNumber}) and is pending release to \`${prBaseRef}\`.`,
-    close_loop_guard: `⚠️ **Dependabot loop guard triggered** — closed this PR because ${decision.recentCount} matching Dependabot PRs were already created in the last 24 hours. If this is a legitimate security update, please review, reopen, and retarget it to \`${targetBranch}\` manually.`,
+    close_loop_guard: `⚠️ **Dependabot loop guard triggered** — closed this PR because ${decision.recentCount} matching Dependabot PRs were already created in the last 24 hours. If this is a legitimate security update, please review and reopen it (manual reopens skip auto-close checks and automatically retarget to \`${targetBranch}\`).`,
   };
 
   // Close the PR first so a failed PATCH never leaves an open PR with a misleading "Closed" comment.
@@ -492,70 +524,84 @@ async function main() {
     throw err;
   }
 
-  const nowMs = Date.now();
-  const since24hIso = new Date(nowMs - LOOP_WINDOW_MS).toISOString().replace(/\.\d{3}Z$/, "Z");
-
-  const [openTargetPrs, mergedTargetPrs, recentDependabotPrs, latestReleasePrs] = await Promise.all(
-    [
-      listOpenPulls(token, repo, targetBranch),
-      searchPulls(token, `repo:${repo} is:pr author:app/dependabot base:${targetBranch} is:merged`),
-      searchPulls(token, `repo:${repo} is:pr author:app/dependabot created:>=${since24hIso}`),
-      searchPulls(token, `repo:${repo} is:pr is:merged base:${prBaseRef} head:${targetBranch}`, {
-        maxPages: 1,
-        perPage: 20,
-      }),
-    ]
-  );
-
-  const pullDetailsCache = new Map();
-  const getPullDetails = async (number) => {
-    if (!pullDetailsCache.has(number)) {
-      pullDetailsCache.set(number, githubRequest(token, `/repos/${repo}/pulls/${number}`));
-    }
-    return pullDetailsCache.get(number);
+  const pr = {
+    number: prNumber,
+    title: prTitle,
+    headRef: prHeadRef,
+    baseRef: prBaseRef,
+    author: prAuthor,
+    eventAction: prEventAction,
+    eventSender: prEventSender,
   };
 
-  const latestReleaseToBaseAt = await findLatestReleaseMergedAt(latestReleasePrs, getPullDetails);
+  const skipLookup =
+    prAuthor !== DEPENDABOT_LOGIN ||
+    prBaseRef === targetBranch ||
+    isManualHumanReopen(prEventAction, prEventSender);
 
-  // Returns true if commit is in baseRef, false if confirmed NOT in baseRef,
-  // or null (fail open) if compare cannot verify (e.g. 404).
-  const isCommitInBase = async (sha) => {
-    try {
-      const comparison = await githubRequest(
-        token,
-        `/repos/${repo}/compare/${encodeURIComponent(sha)}...${encodeURIComponent(prBaseRef)}`
-      );
-      return (
-        comparison.behind_by === 0 &&
-        (comparison.status === "ahead" || comparison.status === "identical")
-      );
-    } catch (err) {
-      if (err.status === 404) {
-        return null;
+  let decision;
+  if (skipLookup) {
+    decision = await decideAction({ pr, targetBranch });
+  } else {
+    const nowMs = Date.now();
+    const since24hIso = new Date(nowMs - LOOP_WINDOW_MS).toISOString().replace(/\.\d{3}Z$/, "Z");
+
+    const [openTargetPrs, mergedTargetPrs, recentDependabotPrs, latestReleasePrs] =
+      await Promise.all([
+        listOpenPulls(token, repo, targetBranch),
+        searchPulls(
+          token,
+          `repo:${repo} is:pr author:app/dependabot base:${targetBranch} is:merged`
+        ),
+        searchPulls(token, `repo:${repo} is:pr author:app/dependabot created:>=${since24hIso}`),
+        searchPulls(token, `repo:${repo} is:pr is:merged base:${prBaseRef} head:${targetBranch}`, {
+          maxPages: 1,
+          perPage: 20,
+        }),
+      ]);
+
+    const pullDetailsCache = new Map();
+    const getPullDetails = async (number) => {
+      if (!pullDetailsCache.has(number)) {
+        pullDetailsCache.set(number, githubRequest(token, `/repos/${repo}/pulls/${number}`));
       }
-      throw err;
-    }
-  };
+      return pullDetailsCache.get(number);
+    };
 
-  const decision = await decideAction({
-    pr: {
-      number: prNumber,
-      title: prTitle,
-      headRef: prHeadRef,
-      baseRef: prBaseRef,
-      author: prAuthor,
-      eventAction: prEventAction,
-      eventSender: prEventSender,
-    },
-    targetBranch,
-    openTargetPrs,
-    mergedTargetPrs,
-    recentDependabotPrs,
-    latestReleaseToBaseAt,
-    getPullDetails,
-    isCommitInBase,
-    nowMs,
-  });
+    const latestReleaseToBaseAt = await findLatestReleaseMergedAt(latestReleasePrs, getPullDetails);
+
+    // Returns true if commit is in baseRef, false if confirmed NOT in baseRef,
+    // or null (fail open) if compare cannot verify (e.g. 404).
+    const isCommitInBase = async (sha) => {
+      try {
+        const comparison = await githubRequest(
+          token,
+          `/repos/${repo}/compare/${encodeURIComponent(sha)}...${encodeURIComponent(prBaseRef)}`
+        );
+        return (
+          comparison.behind_by === 0 &&
+          (comparison.status === "ahead" || comparison.status === "identical")
+        );
+      } catch (err) {
+        if (err.status === 404) {
+          return null;
+        }
+        throw err;
+      }
+    };
+
+    decision = await decideAction({
+      pr,
+      targetBranch,
+      openTargetPrs,
+      mergedTargetPrs,
+      recentDependabotPrs,
+      latestReleaseToBaseAt,
+      getPullDetails,
+      isCommitInBase,
+      nowMs,
+    });
+  }
 
   console.log(`PR #${prNumber} decision:`, JSON.stringify(decision));
 
