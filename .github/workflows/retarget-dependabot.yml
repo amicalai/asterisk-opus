@@ -1,0 +1,52 @@
+name: Retarget Dependabot PRs to Staging
+
+# Dependabot security updates always target the repository's default branch
+# (`main`) and ignore `target-branch` in `.github/dependabot.yml`.
+#
+# This workflow retargets Dependabot PRs opened against `main` to `staging`,
+# while closing duplicates (already open on `staging`, already merged into
+# `staging` pending release to `main`, or rapid-fire retries) so Dependabot
+# cannot loop or spam duplicate PRs.
+#
+# Uses `pull_request_target` (required because `pull_request` gives Dependabot
+# a read-only `GITHUB_TOKEN`), checking out ONLY the default branch's script —
+# never untrusted PR code.
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+  issues: write
+  contents: read
+
+concurrency:
+  group: retarget-dependabot-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  retarget:
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout retarget script from default branch
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts/retarget-dependabot.mjs
+
+      - name: Retarget or deduplicate Dependabot PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          TARGET_BRANCH: staging
+        run: node .github/scripts/retarget-dependabot.mjs
