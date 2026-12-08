@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [staging, main]
+  push:
+    branches: [staging, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-against-asterisk:
+    name: Build against Asterisk 23.4.1
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf \
+            automake \
+            bison \
+            build-essential \
+            curl \
+            file \
+            flex \
+            git \
+            libcurl4-openssl-dev \
+            libedit-dev \
+            libjansson-dev \
+            libltdl-dev \
+            libncurses-dev \
+            libnewt-dev \
+            libogg-dev \
+            libopus-dev \
+            libopusenc-dev \
+            libopusfile-dev \
+            libpopt-dev \
+            libspeex-dev \
+            libspeexdsp-dev \
+            libsqlite3-dev \
+            libsrtp2-dev \
+            libssl-dev \
+            libtool \
+            libvorbis-dev \
+            libxml2-dev \
+            patch \
+            pkg-config \
+            python3 \
+            python3-dev \
+            tar \
+            uuid-dev \
+            xmlstarlet \
+            zlib1g-dev
+
+      - name: Cache configured Asterisk 23.4.1 source tree
+        id: asterisk-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/asterisk
+          key: asterisk-23.4.1-arm64-v1
+
+      - name: Download and configure Asterisk 23.4.1
+        if: steps.asterisk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 23.4.1 https://github.com/asterisk/asterisk.git /tmp/asterisk
+          cd /tmp/asterisk
+          ./bootstrap.sh
+          ./configure \
+            --prefix=/usr \
+            --sysconfdir=/etc \
+            --mandir=/usr/share/man \
+            --libdir=/usr/lib \
+            --localstatedir=/var \
+            --disable-xmldoc \
+            --enable-permanent-dlopen \
+            --with-gsm=internal \
+            --with-popt \
+            --with-z \
+            --with-newt \
+            --with-sqlite3 \
+            --with-speex \
+            --without-dahdi \
+            --without-pri \
+            --without-tonezone \
+            --without-x11 \
+            --with-pjproject-bundled \
+            --with-libcurl \
+            --with-libedit \
+            --with-srtp \
+            --with-opus
+          make menuselect/menuselect
+
+      - name: Copy module sources and compile
+        run: |
+          set -euo pipefail
+          cp -r include/asterisk/* /tmp/asterisk/include/asterisk/
+          cp -r codecs/* /tmp/asterisk/codecs/
+          cp -r res/* /tmp/asterisk/res/
+
+          cd /tmp/asterisk
+          rm -f menuselect-tree menuselect.makeopts \
+            codecs/codec_opus_open_source.o codecs/codec_opus_open_source.so \
+            res/res_format_attr_opus.o res/res_format_attr_opus.so
+
+          make menuselect.makeopts
+          menuselect/menuselect \
+            --disable BUILD_NATIVE \
+            --disable DONT_OPTIMIZE \
+            --disable-category MENUSELECT_CODECS \
+            --disable-category MENUSELECT_RES \
+            --enable codec_opus_open_source \
+            --enable res_format_attr_opus \
+            menuselect.makeopts
+
+          make -j"$(nproc)" include/asterisk/buildopts.h include/asterisk/build.h defaults.h
+          make -j"$(nproc)" codecs res
+
+      - name: Verify compiled shared objects
+        run: |
+          set -euo pipefail
+          for mod in codecs/codec_opus_open_source.so res/res_format_attr_opus.so; do
+            test -s "/tmp/asterisk/$mod"
+            file "/tmp/asterisk/$mod"
+            file "/tmp/asterisk/$mod" | grep -q "ELF.*shared object"
+          done
